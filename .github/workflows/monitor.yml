@@ -1,0 +1,52 @@
+name: e-Yaygın kurs takibi
+on:
+  schedule:
+    # 15 dakikada bir (saat başı yoğunluğundan kaçınmak için 7, 22, 37, 52. dakikalar)
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: 'Çalıştırma türü'
+        type: choice
+        default: deneme-sorgusu
+        options:
+          - telegram-test
+          - deneme-sorgusu
+          - normal
+permissions:
+  contents: write
+concurrency:
+  group: eyaygin-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Kurulum
+        run: pip install -r requirements.txt && python -m playwright install --with-deps chromium
+      - name: Sorgula
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MOD: ${{ inputs.mod }}
+        run: |
+          if [ "$MOD" = "telegram-test" ]; then python monitor.py --telegram-test
+          elif [ "$MOD" = "deneme-sorgusu" ]; then python monitor.py --report
+          else python monitor.py; fi
+      - name: Durumu sakla
+        if: always()
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add state.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Kurs takip durumu [skip ci]'
+            git pull --rebase --quiet || true
+            git push
+          fi
