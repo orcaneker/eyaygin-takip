@@ -1,1 +1,10 @@
-{"courses":{},"errors":{}}
+{
+  "courses": {},
+  "errors": {
+    "Gölbaşı": 1,
+    "Keçiören": 1,
+    "Yenimahalle": 1,
+    "Çankaya": 1
+  },
+  "last_run_date": "2026-12-27"
+}
