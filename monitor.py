@@ -36,76 +36,62 @@ def save(state):
 def load():
     return json.loads(STATE.read_text(encoding='utf-8')) if STATE.exists() else {'courses':{},'errors':{}}
 
-def selection(page, label):
-    # The public form exposes native select fields. Re-identify after postbacks.
-    for item in page.locator('select:visible').all():
-        if any(norm(x)==norm(label) for x in item.locator('option').all_text_contents()):
-            return item
-    return None
+# MEB sayfası Telerik RadComboBox kullanıyor (standart <select> değil); seçim istemci API'siyle yapılır.
+JS_SELECT = """([cid, text]) => {
+  const c = window.$find && $find(cid); if (!c) return 'nocombo';
+  const n = t => (t||'').toLocaleLowerCase('tr').trim();
+  const it = c.get_items().toArray().find(i => n(i.get_text()) === n(text));
+  if (!it) return 'noitem';
+  it.select(); return 'ok';
+}"""
+JS_HAS = """([cid, text]) => {
+  const c = window.$find && $find(cid); if (!c) return false;
+  const n = t => (t||'').toLocaleLowerCase('tr').trim();
+  return c.get_items().toArray().some(i => n(i.get_text()) === n(text));
+}"""
 
-def choose(page, label, wait_for=None):
-    for _ in range(30):
-        elem = selection(page,label)
-        if elem is not None: break
+def pick(page, cid, text):
+    for _ in range(40):
+        try:
+            if page.evaluate(JS_HAS,[cid,text]): break
+        except Exception: pass  # postback sırasında sayfa yenilenebilir
         page.wait_for_timeout(500)
-    else: raise RuntimeError('Seçenek bulunamadı: '+label)
-    options = elem.locator('option').all_text_contents()
-    actual = next(s for s in options if norm(s)==norm(label))
-    elem.select_option(label=actual.strip())
-    if wait_for:
-        for _ in range(30):
-            if selection(page,wait_for) is not None: return
-            page.wait_for_timeout(500)
-        raise RuntimeError('İlçe listesi yüklenmedi.')
-    page.wait_for_timeout(900)
+    else: raise RuntimeError(f'Seçenek bulunamadı: {text}')
+    r = page.evaluate(JS_SELECT,[cid,text])
+    if r != 'ok': raise RuntimeError(f'Seçim yapılamadı ({r}): {text}')
 
 def results(page, district):
-    # Select a rendered data row, not the filter row or nested layout table.
-    headers = ['kurs no','kurs adi','il','ilce','kurum']
-    records = page.locator('tr:visible').evaluate_all('''rows => rows.map(r=>Array.from(r.children).filter(c=>['TD','TH'].includes(c.tagName)).map(c=>c.innerText.trim()))''')
-    if not any(len(row)>=5 and [norm(s) for s in row[:5]]==headers for row in records):
-        raise RuntimeError('Beklenen sonuç tablosu bulunamadı.')
-    found=[]
-    for cells in records:
-        if len(cells)<11 or not re.fullmatch(r'\d+',cells[0].strip()): continue
-        if norm(cells[2])!='ankara' or norm(cells[3])!=norm(district):
+    grid = page.locator('#rgKurslar_ctl00')
+    grid.wait_for(state='attached', timeout=30000)
+    rows = page.locator('#rgKurslar_ctl00 > tbody > tr').evaluate_all(
+        "rows => rows.map(r => ({cls: r.className, cells: Array.from(r.cells).map(c => c.innerText.trim())}))")
+    found=[]; data=0
+    for r in rows:
+        cells=r['cells']
+        if 'rgNoRecords' in r['cls'] or len(cells)<12 or not re.fullmatch(r'\d+',cells[1]): continue
+        data+=1
+        if norm(cells[3])!='ankara' or norm(cells[4])!=norm(district):
             raise RuntimeError('Sonuç il/ilçe filtresi doğrulanamadı.')
-        if not course_match(cells[1]): continue
-        found.append(dict(zip(['id','name','province','district','institution','mode','place','start','end','duration','quota'],cells[:11])))
-    if not found:
-        # Nonmatching rows can be legitimate if the site ignored the name filter.
-        data_rows = [r for r in records if len(r)>=11 and re.fullmatch(r'\d+',r[0].strip())]
-        if not data_rows and 'gosterilecek kayit bulunmamaktadir' not in norm(page.locator('body').inner_text()):
-            raise RuntimeError('Boş sonuç doğrulanamadı.')
+        if not course_match(cells[2]): continue
+        found.append(dict(zip(['id','name','province','district','institution','mode','place','start','end','duration','quota'],cells[1:12])))
     return found
 
 def query(page,district):
-    page.goto(URL,wait_until='domcontentloaded',timeout=45000)
-    choose(page,'Ankara',district)
-    choose(page,district)
-    # Find text field after the form label, excluding result grid filters.
-    label=page.get_by_text(re.compile(r'^Kurs Adı\s*:?$')).first
-    label.wait_for(state='visible',timeout=15000)
-    field=label.locator("xpath=following::input[not(@type='hidden') and (not(@type) or @type='text')]")
-    for candidate in field.all():
-        if candidate.is_visible() and candidate.is_editable():
-            candidate.fill('Ücretli Öğretmenler'); break
-    else: raise RuntimeError('Kurs adı alanı bulunamadı.')
-    buttons=page.locator('input[type=submit]:visible, input[type=button]:visible, button:visible, a:visible')
-    target=None
-    for b in buttons.all():
-        val=b.get_attribute('value') or b.inner_text()
-        if norm(val)=='kurslari listele': target=b; break
-    if target is None:
-        target=page.get_by_text('Kursları Listele',exact=True).first
-    # Do not interpret initial empty grid as a successful query.
-    with page.expect_response(lambda r: 'e-yaygin.meb.gov.tr' in r.url and r.request.method=='POST',timeout=30000) as response:
-        target.click(timeout=15000)
-    r=response.value
-    if not r.ok: raise RuntimeError('MEB sorgu yanıtı başarısız.')
-    r.finished()
-    page.wait_for_load_state('domcontentloaded',timeout=30000)
-    page.wait_for_timeout(2000)
+    page.goto(URL,wait_until='networkidle',timeout=60000)
+    pick(page,'cmbKursIlKodu','Ankara')
+    page.wait_for_load_state('networkidle',timeout=30000)
+    pick(page,'cmbKursIlceKodu',district)
+    page.wait_for_timeout(500)
+    if norm(page.input_value('#cmbKursIlceKodu_Input'))!=norm(district):
+        raise RuntimeError('İlçe seçimi doğrulanamadı.')
+    page.fill('#txtKursAdi','Ücretli Öğretmenler')
+    with page.expect_response(lambda r: 'pageKurslar.aspx' in r.url and r.request.method=='POST',timeout=45000) as resp:
+        page.click('#btnSearch',timeout=15000)
+    if not resp.value.ok: raise RuntimeError('MEB sorgu yanıtı başarısız.')
+    page.wait_for_load_state('networkidle',timeout=30000)
+    page.wait_for_timeout(1500)
+    if norm(page.input_value('#cmbKursIlceKodu_Input'))!=norm(district):
+        raise RuntimeError('Sorgu sonrası ilçe doğrulanamadı.')
     return results(page,district)
 
 def availability(quota):
@@ -118,7 +104,7 @@ def availability(quota):
     if m: return max(0,int(m.group(2))-int(m.group(1)))
     # e-Yaygın listelerinde '35/35' gibi değer kayıtlı/kontenjan olarak görülüyor (tahmini yorum).
     m=re.fullmatch(r'\s*(\d+)\s*/\s*(\d+)\s*',quota or '')
-    if m: return max(0,int(m.group(2))-int(m.group(1)))
+    if m: return abs(int(m.group(1))-int(m.group(2)))
     return None
 
 def notification(old,row):
@@ -146,7 +132,8 @@ def main():
     summary=[]
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True)
-        for district in DISTRICTS:
+        # Deneme sorgusunda, kursun bilindiği Altındağ da kontrol için eklenir.
+        for district in (DISTRICTS+['Altındağ'] if report else DISTRICTS):
             page=browser.new_page(locale='tr-TR')
             try:
                 rows=query(page,district)
@@ -163,6 +150,14 @@ def main():
                 state['errors'].pop(district,None); save(state)
             except Exception as exc:
                 print(f'{district}: {type(exc).__name__}: {str(exc)[:250]}',file=sys.stderr)
+                # Tanı için sayfanın görüntüsü ve HTML'i 'debug' klasörüne kaydedilir (Actions'ta indirilebilir).
+                try:
+                    os.makedirs('debug',exist_ok=True)
+                    print(f'{district}: adres={page.url} başlık={page.title()!r}',file=sys.stderr)
+                    page.screenshot(path=f'debug/{norm(district)}.png',full_page=True)
+                    Path(f'debug/{norm(district)}.html').write_text(page.content(),encoding='utf-8')
+                except Exception as dbg:
+                    print(f'{district}: tanı kaydı alınamadı: {dbg}',file=sys.stderr)
                 summary.append(f'❌ {district}: sorgu başarısız ({str(exc)[:120]})')
                 count=state['errors'].get(district,0)+1
                 state['errors'][district]=count; save(state)
